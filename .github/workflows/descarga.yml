@@ -1,0 +1,38 @@
+name: Descarga NEX Perú
+on:
+  workflow_dispatch:
+    inputs:
+      variable:
+        description: Variable
+        type: choice
+        options: [pr, tasmax, tasmin, hurs, sfcWind, rsds]
+      escenario:
+        description: Experimento
+        type: choice
+        options: [historical, ssp126, ssp245, ssp370, ssp585, todos]
+      modelo:
+        description: Un modelo (prueba) o "todos"
+        default: ACCESS-CM2
+permissions:
+  contents: write
+concurrency: descarga-nex
+jobs:
+  bajar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        esc: ${{ fromJSON(inputs.escenario == 'todos' && '["historical","ssp126","ssp245","ssp370","ssp585"]' || format('["{0}"]', inputs.escenario)) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install netCDF4 cftime numpy requests
+      - run: python publicar.py "$VAR" "$ESC" "$MODELO" 12
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VAR: ${{ inputs.variable }}
+          ESC: ${{ matrix.esc }}
+          MODELO: ${{ inputs.modelo }}
