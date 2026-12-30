@@ -31,13 +31,14 @@ def ses():
 def pedir(url, params=None, intentos=6, t=60):
     for k in range(intentos):
         try:
-            r = ses().get(url, params=params, timeout=t)
+            r = ses().get(url, params=params, timeout=(10, t))
             r.raise_for_status()
             return r.content
         except requests.RequestException:
+            _loc.__dict__.pop("s", None)        # conexion nueva en cada reintento
             if k == intentos - 1:
                 raise
-            time.sleep(min(60, 3 * 2 ** k))
+            time.sleep(min(30, 2 * 2 ** k))
 
 
 def log(raiz, m):

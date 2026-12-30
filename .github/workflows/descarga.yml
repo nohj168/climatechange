@@ -30,7 +30,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
       - run: pip install netCDF4 cftime numpy requests
-      - run: python publicar.py "$VAR" "$ESC" "$MODELO" 12
+      - run: python publicar.py "$VAR" "$ESC" "$MODELO" 6
         env:
           GH_TOKEN: ${{ github.token }}
           VAR: ${{ inputs.variable }}
