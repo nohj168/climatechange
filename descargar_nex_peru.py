@@ -19,7 +19,9 @@ I0, I1, J0, J1 = 165, 240, 1114, 1165          # celdas -18.625..0.125 N, -81.37
 LAT = -59.875 + 0.25 * np.arange(I0, I1 + 1)
 LON = 0.125 + 0.25 * np.arange(J0, J1 + 1) - 360
 VERSION = "v2.0"
-_l, _loc = threading.Lock(), threading.local()
+FUENTE = os.environ.get("NEX_FUENTE", "")       # "s3" salta THREDDS (para pruebas)
+CUENTA = {"s3": 0}
+_l, _loc, _nc = threading.Lock(), threading.local(), threading.Lock()   # _nc: netCDF4 no admite hilos
 
 
 def ses():
@@ -28,7 +30,7 @@ def ses():
     return _loc.s
 
 
-def pedir(url, params=None, intentos=6, t=60):
+def pedir(url, params=None, intentos=2, t=60):
     for k in range(intentos):
         try:
             r = ses().get(url, params=params, timeout=(10, t))
@@ -57,7 +59,7 @@ def listar(prefijo, delim=False):
             p["delimiter"] = "/"
         if tok:
             p["continuation-token"] = tok
-        x = pedir(S3, p).decode()
+        x = pedir(S3, p, 6).decode()
         claves += re.findall(r"<Key>(.*?)</Key>", x)
         pref += re.findall(r"<CommonPrefixes><Prefix>(.*?)</Prefix>", x)
         m = re.search(r"<NextContinuationToken>(.*?)</Next", x)
@@ -84,7 +86,57 @@ def inventario(var):
         return {a: o for a, o in ex.map(uno, [(m, e) for m in mods for e in ESC]) if o}
 
 
+def por_s3(ruta, var, destino):
+    """Respaldo: baja el archivo global de S3 y recorta. Mismos valores que THREDDS."""
+    tmp = destino + ".s3"
+    for k in range(4):
+        try:
+            with requests.get(S3 + "NEX-GDDP-CMIP6/" + ruta, stream=True, timeout=(10, 60)) as x:
+                x.raise_for_status()
+                with open(tmp, "wb") as h:
+                    for b in x.iter_content(1 << 20):
+                        h.write(b)
+                if os.path.getsize(tmp) != int(x.headers["Content-Length"]):
+                    raise IOError("S3: archivo incompleto")
+            break
+        except (requests.RequestException, IOError):
+            if k == 3:
+                raise
+            time.sleep(5 * 2 ** k)
+    try:
+        with _nc, netCDF4.Dataset(tmp) as d:
+            d.set_auto_maskandscale(False)
+            if d[var].dimensions != ("time", "lat", "lon") or d[var].shape[1:] != (600, 1440):
+                raise ValueError("S3: malla inesperada")
+            if not (np.allclose(d["lat"][I0:I1 + 1], LAT) and np.allclose(d["lon"][J0:J1 + 1] - 360, LON)):
+                raise ValueError("S3: coordenadas inesperadas")
+            t = d["time"]
+            return t[:].astype("f8"), d[var][:, I0:I1 + 1, J0:J1 + 1].astype("<f4"), t.units, t.calendar
+    finally:
+        os.remove(tmp)
+
+
 def bajar(ruta, var, anio, destino):
+    os.makedirs(os.path.dirname(destino), exist_ok=True)
+    try:
+        if FUENTE == "s3":
+            raise requests.ConnectionError
+        t, v, uni, cal = por_thredds(ruta, var)
+    except (requests.RequestException, IOError):
+        t, v, uni, cal = por_s3(ruta, var, destino)
+        with _l:
+            CUENTA["s3"] += 1
+    f = cftime.num2date(t, uni, cal)
+    if {x.year for x in f} != {anio}:
+        raise ValueError(f"fechas fuera de {anio}")
+    dias = np.array([[x.year, x.month, x.day] for x in f], "i2")
+    tmp = destino + ".tmp"
+    with open(tmp, "wb") as h:
+        np.savez_compressed(h, v=v, dias=dias, cal=cal, url=DAP + ruta)
+    os.replace(tmp, destino)
+
+
+def por_thredds(ruta, var):
     dds = pedir(DAP + ruta + ".dds").decode()
     n = int(re.search(rf"Float32 {var}\[time = (\d+)\]\[lat = 600\]\[lon = 1440\]", dds)[1])
     das = pedir(DAP + ruta + ".das").decode()
@@ -111,15 +163,7 @@ def bajar(ruta, var, anio, destino):
         raise IOError("cabecera binaria inesperada")
     t = np.frombuffer(c, ">f8", n, it)
     v = np.frombuffer(c, ">f4", nv // 4, iv).reshape(forma).astype("<f4")
-    f = cftime.num2date(t, uni, cal)
-    if {x.year for x in f} != {anio}:
-        raise ValueError(f"fechas fuera de {anio}")
-    dias = np.array([[x.year, x.month, x.day] for x in f], "i2")
-    os.makedirs(os.path.dirname(destino), exist_ok=True)
-    tmp = destino + ".tmp"
-    with open(tmp, "wb") as h:
-        np.savez_compressed(h, v=v, dias=dias, cal=cal, url=DAP + ruta)
-    os.replace(tmp, destino)
+    return t, v, uni, cal
 
 
 def huella(f):
@@ -224,7 +268,9 @@ def main():
         def intenta_armar(g):
             nonlocal fallas
             try:
-                log(raiz, "armado " + os.path.basename(armar(raiz, var, *g, grupos[g], lambda y: cache(*g, y))))
+                with _nc:
+                    f = armar(raiz, var, *g, grupos[g], lambda y: cache(*g, y))
+                log(raiz, "armado " + os.path.basename(f))
             except Exception as x:
                 fallas += 1; log(raiz, f"FALLA al armar {g}: {x}")
         for g in [g for g in grupos if falta[g] == 0]:
@@ -242,7 +288,7 @@ def main():
                     fallas += 1; log(raiz, f"FALLA {var} {m} {e} {y}: {str(x)[:160]}")
                 if n % 50 == 0:
                     s = (time.time() - t0) / n; log(raiz, f"{var}: {n}/{len(pend)}, {s:.2f} s/archivo, faltan {s*(len(pend)-n)/3600:.1f} h")
-    log(raiz, f"FIN, fallas: {fallas}")
+    log(raiz, f"FIN, fallas: {fallas}, anios por S3: {CUENTA['s3']}")
     sys.exit(3 if fallas else 0)
 
 
